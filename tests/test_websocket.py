@@ -1,12 +1,11 @@
 import asyncio
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
-import socket
 from typing_extensions import override
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock
 
 from nonebot.compat import type_validate_python
-from nonebot.drivers import URL, Request, Timeout, WebSocket
+from nonebot.drivers import URL, Request, Response, Timeout, WebSocket
 import pytest
 
 from nonebot.adapters.qq import Adapter
@@ -91,26 +90,35 @@ async def test_gateway_request_disables_receive_timeout():
 
 
 @pytest.mark.asyncio
-async def test_gateway_discovery_recovers_after_temporary_dns_failure(monkeypatch):
+async def test_startup_retries_gateway_discovery(monkeypatch):
     received = asyncio.get_running_loop().create_future()
     adapter = RequestCapturingAdapter(received)
-    adapter.qq_config = Config()
     adapter.tasks = set()
+    adapter.qq_config = Config()
     info = type_validate_python(
         BotInfo, {"id": "BOT", "secret": "SECRET", "shard": (0, 1)}
     )
-    error = ConnectionError("lookup failed")
-    error.__context__ = socket.gaierror(socket.EAI_AGAIN, "temporary DNS failure")
-    gateway = Mock(url="wss://gateway.invalid/", session_start_limit=Mock(remaining=1))
-    lookup = AsyncMock(side_effect=[error, gateway])
-    monkeypatch.setattr(Bot, "shard_url_get", lookup)
+    responses = [
+        OSError("network not ready"),
+        Response(200, content=b'{"access_token":"test","expires_in":3600}'),
+        Response(503),
+        Response(401),
+        TimeoutError(),  # Token refresh after the gateway's 401.
+        Response(200, content=b'{"access_token":"fresh","expires_in":3600}'),
+        Response(
+            200,
+            content=b'{"url":"wss://gateway.invalid","shards":1,"session_start_limit":{"total":1,"remaining":1,"reset_after":0,"max_concurrency":1}}',
+        ),
+    ]
+    request = AsyncMock(side_effect=responses)
+    monkeypatch.setattr(adapter, "request", request)
     monkeypatch.setattr("nonebot.adapters.qq.adapter.RECONNECT_INTERVAL", 0)
-
     try:
         await asyncio.wait_for(adapter.run_bot_websocket(info), timeout=1)
-        assert lookup.await_count == 2
-        request = await asyncio.wait_for(received, timeout=1)
-        assert str(request.url) == gateway.url
+        assert request.await_count == len(responses)
+        assert (
+            await asyncio.wait_for(received, timeout=1)
+        ).url.host == "gateway.invalid"
         assert len(adapter.tasks) == 1
     finally:
         await adapter.shutdown()

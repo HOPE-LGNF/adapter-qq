@@ -1,7 +1,6 @@
 import asyncio
 import binascii
 import json
-import socket
 import sys
 from typing import Any, Literal, cast
 from typing_extensions import override
@@ -30,7 +29,12 @@ from nonebot.adapters import Adapter as BaseAdapter
 from .bot import Bot
 from .config import BotInfo, Config
 from .event import EVENT_CLASSES, Event, MessageAuditEvent, ReadyEvent
-from .exception import ApiNotAvailable
+from .exception import (
+    ActionFailed,
+    ApiNotAvailable,
+    NetworkError,
+    UnauthorizedException,
+)
 from .models import (
     Dispatch,
     Heartbeat,
@@ -48,17 +52,6 @@ from .store import audit_result
 from .utils import API, log
 
 RECONNECT_INTERVAL = 3.0
-
-
-def _is_temporary_dns_error(error: BaseException | None) -> bool:
-    # HTTP drivers may wrap the resolver error, even with `raise ... from None`.
-    seen: set[int] = set()
-    while error is not None and id(error) not in seen:
-        if isinstance(error, socket.gaierror):
-            return error.errno == socket.EAI_AGAIN
-        seen.add(id(error))
-        error = error.__cause__ or error.__context__
-    return False
 
 
 class Adapter(BaseAdapter):
@@ -154,20 +147,41 @@ class Adapter(BaseAdapter):
     async def run_bot_websocket(self, bot_info: BotInfo) -> None:
         bot = Bot(self, bot_info.id, bot_info)
 
-        # get sharded gateway url
-        try:
-            while True:
-                try:
-                    gateway_info = await bot.shard_url_get()
-                    break
-                except Exception as e:
-                    if not _is_temporary_dns_error(e):
-                        raise
+        delay = RECONNECT_INTERVAL
+        while True:
+            try:
+                gateway_info = await bot.shard_url_get()
+                break
+            except Exception as error:
+                if (
+                    isinstance(error, UnauthorizedException)
+                    and error.refresh_error is not None
+                ):
+                    error = error.refresh_error
+                status = (
+                    error.status_code
+                    if isinstance(error, (ActionFailed, NetworkError))
+                    else None
+                )
+                reason = f"HTTP {status}" if status else type(error).__name__
+                if isinstance(error, ApiNotAvailable) or (
+                    status is not None
+                    and 400 <= status < 500
+                    and status not in (408, 425, 429)
+                ):
+                    log(
+                        "ERROR",
+                        f"Gateway discovery rejected ({reason}). Check bot config.",
+                    )
+                    return
                 log(
                     "WARNING",
-                    "Temporary DNS failure during gateway discovery. Retrying...",
+                    f"Gateway discovery failed ({reason}). Retrying in {delay:g}s.",
                 )
-                await asyncio.sleep(RECONNECT_INTERVAL)
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 60.0)
+
+        try:
             ws_url = URL(gateway_info.url)
             if self.qq_config.qq_custom_gateway_url:
                 ws_url = self.qq_config.qq_custom_gateway_url
